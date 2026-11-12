@@ -23,6 +23,8 @@ from robonix_api import Err, Ok
 from piper_provider import piper_arm
 
 from piper_arm_mcp import (  # type: ignore[import-not-found]
+    ArmHome_Request,
+    ArmHome_Response,
     DisableArm_Request,
     DisableArm_Response,
     DisableGripper_Request,
@@ -449,6 +451,54 @@ def jog_joint(req: JogJoint_Request) -> JogJoint_Response:
             arm=arm,
             target_joints_deg=[],
             detail=_mcp_error_detail(exc),
+        )
+
+
+def home(req: ArmHome_Request) -> ArmHome_Response:
+    """SDK-backend implementation of robonix/primitive/arm/home.
+
+    The MCP handler for this contract is registered once in :mod:`piper_ctl.main`
+    and dispatches to this function when ``backend: sdk``; registering it here as
+    well used to win the first-wins handler table and made every ``home`` call
+    fail with "Piper primitive is not active" in the ros2 backend.
+
+    Drive J1..J6 back to the all-zero teaching pose and verify the residual.
+
+    This is the posture the driver produces at startup and the one the grasp
+    skill parks in before it hands the base over to nav2/quadruped motion.
+    Idempotent: an arm that is already home just returns residual<=tol_deg.
+    `tol_deg`/`timeout_s`/`speed_percent` <= 0 select the documented defaults
+    (3 deg / 25 s / 30 %). The SDK backend relies on the controller's own
+    settle logic, so `timeout_s` is advisory here.
+    """
+    arm = str(_config.get("arm_label", "unknown"))
+    try:
+        tol_deg = float(req.tol_deg) if req.tol_deg and req.tol_deg > 0 else 3.0
+        speed = int(req.speed_percent) if req.speed_percent and req.speed_percent > 0 else 30
+        controller = _require_controller()
+        controller.execute_joint_trajectory(
+            [JointTrajectoryWaypoint(name="home", joints_deg=(0.0,) * 6)],
+            speed,
+        )
+        joints = list(controller.status().joints_deg)
+        residual = max((abs(v) for v in joints), default=float("inf"))
+        return ArmHome_Response(
+            success=residual <= tol_deg,
+            arm=arm,
+            detail=(
+                f"{arm} home: residual {residual:.2f} deg "
+                f"(tol {tol_deg:.1f} deg)"
+            ),
+            joints_deg=[float(v) for v in joints],
+            residual_deg=float(residual),
+        )
+    except Exception as exc:  # noqa: BLE001
+        return ArmHome_Response(
+            success=False,
+            arm=arm,
+            detail=_mcp_error_detail(exc),
+            joints_deg=[],
+            residual_deg=float("inf"),
         )
 
 

@@ -1,0 +1,12 @@
+# Drive joints J1..J6 to the all-zero teaching pose ("home") and report
+# the residual. Zero-valued request fields select the defaults documented
+# in home.v1.toml.
+float64 tol_deg
+float64 timeout_s
+int32 speed_percent
+---
+bool success
+string arm
+string detail
+float64[] joints_deg
+float64 residual_deg

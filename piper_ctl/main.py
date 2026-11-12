@@ -59,6 +59,11 @@ from typing import Any, Optional
 
 from robonix_api import Ok, Err
 
+from piper_arm_mcp import (  # type: ignore[import-not-found]
+    ArmHome_Request,
+    ArmHome_Response,
+)
+
 from piper_provider import piper_arm as piper_ctl
 
 logging.basicConfig(
@@ -472,6 +477,149 @@ def shutdown():
     if _backend == "sdk":
         return sdk_backend.shutdown()
     return _ros_shutdown()
+
+
+_HOME_JOINT_NAMES = ["joint1", "joint2", "joint3", "joint4", "joint5", "joint6"]
+
+
+def _ros_home(req: ArmHome_Request) -> ArmHome_Response:
+    """Drive J1..J6 back to the all-zero teaching pose over ROS topics.
+
+    Publishes `sensor_msgs/JointState` zeros on the joint_command topic the
+    same way the grasp skill and the hand-eye tool do, enables the arm first
+    (no motion, mirrors `jog_joint` semantics), then polls
+    `<ns>/joint_states_single` until every joint is within `tol_deg` or
+    `timeout_s` expires. Returns the settled joints in degrees plus the
+    residual, so the caller can prove the arm really is home before moving
+    the base.
+    """
+    cfg = _resolved_cfg or {}
+    ns = str(cfg.get("arm_namespace", "/arm"))
+    if not ns.startswith("/"):
+        ns = "/" + ns
+    joint_states_topic = str(cfg.get("joint_states_topic", f"{ns}/joint_states_single"))
+    joint_command_topic = str(cfg.get("joint_command_topic", f"{ns}/joint_command"))
+    enable_topic = f"{ns}/enable_flag"
+    arm = str(cfg.get("arm_label", "piper_ctl"))
+
+    tol_deg = float(req.tol_deg) if req.tol_deg and req.tol_deg > 0 else 3.0
+    timeout_s = float(req.timeout_s) if req.timeout_s and req.timeout_s > 0 else 25.0
+    speed = int(req.speed_percent) if req.speed_percent and req.speed_percent > 0 else 30
+    speed = max(1, min(speed, 100))
+
+    import math
+
+    try:
+        import rclpy
+        from rclpy.node import Node
+        from rclpy.qos import (
+            DurabilityPolicy,
+            HistoryPolicy,
+            QoSProfile,
+            ReliabilityPolicy,
+        )
+        from sensor_msgs.msg import JointState
+        from std_msgs.msg import Bool
+    except ImportError as e:  # noqa: BLE001
+        return ArmHome_Response(
+            success=False, arm=arm,
+            detail=f"rclpy/sensor_msgs unavailable in the ros2 backend: {e}",
+            joints_deg=[], residual_deg=float("inf"),
+        )
+
+    owned_ctx = False
+    try:
+        if not rclpy.ok():
+            rclpy.init(args=None)
+            owned_ctx = True
+        node = Node("piper_home_cmd")
+        qos = QoSProfile(
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.VOLATILE,
+            history=HistoryPolicy.KEEP_LAST,
+            depth=1,
+        )
+        pub = node.create_publisher(JointState, joint_command_topic, qos)
+        enable_pub = node.create_publisher(Bool, enable_topic, qos)
+        latest: dict[str, list[float]] = {}
+
+        def _on_joint_state(msg: JointState) -> None:
+            latest["pos"] = [float(v) for v in msg.position[:6]]
+
+        node.create_subscription(JointState, joint_states_topic, _on_joint_state, qos)
+
+        cmd = JointState()
+        cmd.name = list(_HOME_JOINT_NAMES)
+        cmd.position = [0.0] * 6
+        cmd.velocity = [0.0] * 6 + [float(speed)]
+        cmd.effort = []
+
+        enable_pub.publish(Bool(data=True))
+        deadline = time.monotonic() + min(timeout_s, 60.0)
+        settled = 0
+        while time.monotonic() < deadline:
+            pub.publish(cmd)
+            rclpy.spin_once(node, timeout_sec=0.05)
+            pos = latest.get("pos")
+            if pos and len(pos) >= 6:
+                residual = max(abs(v) for v in pos) * 180.0 / math.pi
+                if residual <= tol_deg:
+                    settled += 1
+                    if settled >= 3:
+                        break
+                else:
+                    settled = 0
+
+        pos = latest.get("pos")
+        if not pos or len(pos) < 6:
+            return ArmHome_Response(
+                success=False, arm=arm,
+                detail=(
+                    f"{arm} home: no JointState on {joint_states_topic} within "
+                    f"{timeout_s:.1f}s — CAN link or driver is down"
+                ),
+                joints_deg=[], residual_deg=float("inf"),
+            )
+        joints_deg = [v * 180.0 / math.pi for v in pos]
+        residual = max(abs(v) for v in joints_deg)
+        ok = residual <= tol_deg
+        detail = (
+            f"{arm} home: residual {residual:.2f} deg (tol {tol_deg:.1f} deg)"
+            if ok
+            else (
+                f"{arm} home timed out after {timeout_s:.1f}s: residual "
+                f"{residual:.2f} deg (tol {tol_deg:.1f} deg); the driver may "
+                f"be disabled, e-stopped, or the joints are blocked"
+            )
+        )
+        return ArmHome_Response(
+            success=ok, arm=arm, detail=detail,
+            joints_deg=[round(v, 2) for v in joints_deg],
+            residual_deg=round(residual, 3),
+        )
+    except Exception as e:  # noqa: BLE001
+        return ArmHome_Response(
+            success=False, arm=arm, detail=f"{arm} home failed: {e}",
+            joints_deg=[], residual_deg=float("inf"),
+        )
+    finally:
+        try:
+            node.destroy_node()  # type: ignore[possibly-undefined]
+        except Exception:  # noqa: BLE001
+            pass
+        if owned_ctx:
+            try:
+                rclpy.shutdown()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+@piper_ctl.mcp("robonix/primitive/arm/home")
+def home(req: ArmHome_Request) -> ArmHome_Response:
+    """Drive the arm back to the all-zero teaching pose and verify it settled."""
+    if _backend == "sdk":
+        return sdk_backend.home(req)
+    return _ros_home(req)
 
 
 if __name__ == "__main__":
