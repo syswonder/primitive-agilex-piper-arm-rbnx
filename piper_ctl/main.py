@@ -62,6 +62,8 @@ from robonix_api import Ok, Err
 from piper_arm_mcp import (  # type: ignore[import-not-found]
     ArmHome_Request,
     ArmHome_Response,
+    GetStatus_Request,
+    GetStatus_Response,
 )
 
 from piper_provider import piper_arm as piper_ctl
@@ -437,9 +439,6 @@ def _ros_shutdown():
     return Ok()
 
 
-# Importing the SDK module registers its MCP and health handlers on the shared
-# provider. It does not import or connect piper_sdk until SDK activation.
-from piper_arm_sdk import main as sdk_backend  # noqa: E402
 
 
 _backend = "ros2"
@@ -616,12 +615,172 @@ def _ros_home(req: ArmHome_Request) -> ArmHome_Response:
                 pass
 
 
+def _ros_status(req: GetStatus_Request) -> GetStatus_Response:
+    """把 `joint_states_single` + `arm_status` 的实时值照实报上去（不动机器人）。
+
+    以前 client 拿到的永远是 `connected:false / telemetry_valid:false`（那是
+    piper_arm_sdk 的实现，而 SDK backend 根本没激活），pilot 看了就以为"臂不可用"。
+    这里用短命 rclpy 节点订阅最多 3 s：关节有数据就 connected=true；厂商状态话题
+    也在就一并报 ctrl_mode/teach/motion/err，并在 detail 里翻成人话。
+    """
+    import math
+
+    cfg = _resolved_cfg or {}
+    ns = str(cfg.get("arm_namespace", "/arm"))
+    if not ns.startswith("/"):
+        ns = "/" + ns
+    joint_states_topic = str(cfg.get("joint_states_topic", f"{ns}/joint_states_single"))
+    arm_status_topic = str(cfg.get("arm_status_topic", f"{ns}/arm_status"))
+    arm = str(cfg.get("arm_label", "piper_ctl"))
+    can_port = str(cfg.get("can_port", ""))
+
+    response = GetStatus_Response(arm=arm, can_port=can_port)
+    try:
+        import rclpy
+        from rclpy.node import Node
+        from rclpy.qos import (
+            DurabilityPolicy,
+            HistoryPolicy,
+            QoSProfile,
+            ReliabilityPolicy,
+        )
+        from sensor_msgs.msg import JointState
+    except ImportError as error:  # noqa: BLE001
+        response.detail = f"rclpy/sensor_msgs unavailable in the ros2 backend: {error}"
+        return response
+
+    owned_ctx = False
+    node = None
+    try:
+        if not rclpy.ok():
+            rclpy.init(args=None)
+            owned_ctx = True
+        node = Node("piper_status_probe")
+        qos = QoSProfile(
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.VOLATILE,
+            history=HistoryPolicy.KEEP_LAST,
+            depth=1,
+        )
+        latest: dict = {}
+
+        def _on_joint_state(msg: JointState) -> None:
+            latest["joints"] = [float(v) for v in msg.position]
+            latest["names"] = list(msg.name)
+
+        node.create_subscription(JointState, joint_states_topic, _on_joint_state, qos)
+
+        try:
+            from piper_msgs.msg import PiperStatusMsg  # type: ignore[import-not-found]
+
+            def _on_arm_status(msg) -> None:
+                latest["status"] = msg
+
+            node.create_subscription(PiperStatusMsg, arm_status_topic,
+                                     _on_arm_status, qos)
+        except Exception as error:  # noqa: BLE001 —— 厂商消息没装就只报关节
+            latest["status_error"] = f"{type(error).__name__}: {error}"
+
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            rclpy.spin_once(node, timeout_sec=0.05)
+            if latest.get("joints") and latest.get("status") is not None:
+                break
+
+        joints = latest.get("joints") or []
+        names = latest.get("names") or []
+        status = latest.get("status")
+
+        response.connected = bool(joints)
+        response.telemetry_valid = bool(joints) and status is not None
+        response.joints_deg = [round(v * 180.0 / math.pi, 2) for v in joints[:6]]
+
+        # 夹爪：joint_states_single 第 7 位是开口（米）；有的版本不带
+        if len(joints) >= 7:
+            response.gripper_opening_m = round(float(joints[6]), 4)
+            response.gripper_enabled = True
+        elif "gripper" in names:
+            try:
+                response.gripper_opening_m = round(float(joints[names.index("gripper")]), 4)
+                response.gripper_enabled = True
+            except (ValueError, IndexError):
+                pass
+
+        if status is None:
+            # 没有厂商状态也能判断"连上了"，只是 mode 不可知 → 不谎报 unlocked
+            response.enabled = bool(joints)
+            response.motion_unlocked = bool(joints)
+            extra = f"；{arm_status_topic} 没有数据（{latest.get('status_error', '超时')}）"
+            response.detail = (
+                f"{arm}: {len(joints)} joint(s) live on {joint_states_topic}，"
+                f"ctrl_mode 未知{extra}")
+            return response
+
+        ctrl = int(getattr(status, "ctrl_mode", 0))
+        teach = int(getattr(status, "teach_status", 0))
+        arm_state = int(getattr(status, "arm_status", 0))
+        motion = int(getattr(status, "motion_status", 0))
+        err = int(getattr(status, "err_code", 0))
+        response.error_code = err
+        response.enabled = arm_state == 0 and teach != 1
+        # CAN(1)/以太网(3) 控制模式、不在示教记录、无异常 → 才认为能接受运动指令
+        response.motion_unlocked = ctrl in (1, 3) and teach != 1 and arm_state == 0
+        # 厂商字段是「通信异常」的布尔量（0=正常/1=异常），这里翻成正向语义。
+        response.joint_communication_ok = [
+            not bool(getattr(status, f"communication_status_joint_{i}", False))
+            for i in range(1, 7)]
+        response.joint_fault_codes = [
+            1 if bool(getattr(status, f"joint_{i}_angle_limit", False)) else 0
+            for i in range(1, 7)]
+
+        ctrl_names = {0: "待机", 1: "CAN控制", 2: "示教", 3: "以太网", 4: "wifi",
+                      5: "遥控器", 6: "联动示教", 7: "离线轨迹"}
+        teach_names = {0: "关", 1: "正在示教记录", 2: "示教结束", 3: "示教复现"}
+        detail = (f"{arm}: connected, ctrl_mode={ctrl}({ctrl_names.get(ctrl, '?')}), "
+                  f"teach={teach}({teach_names.get(teach, '?')}), "
+                  f"arm_status={arm_state}, motion={motion}, err={err}")
+        if teach == 1 or ctrl == 2:
+            detail += "；固件在示教模式/示教记录中会忽略 CAN 运动指令"
+        elif ctrl not in (1, 3):
+            detail += "；不在 CAN/以太网控制模式，运动指令不会生效"
+        response.detail = detail
+        return response
+    finally:
+        if node is not None:
+            try:
+                node.destroy_node()
+            except Exception:  # noqa: BLE001
+                pass
+        if owned_ctx:
+            try:
+                rclpy.shutdown()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+@piper_ctl.mcp("robonix/primitive/arm/status")
+def status(req: GetStatus_Request) -> GetStatus_Response:
+    """Read live arm/gripper telemetry from ROS topics without moving the arm."""
+    if _backend == "sdk":
+        return sdk_backend.status(req)
+    return _ros_status(req)
+
+
+
 @piper_ctl.mcp("robonix/primitive/arm/home")
 def home(req: ArmHome_Request) -> ArmHome_Response:
     """Drive the arm back to the all-zero teaching pose and verify it settled."""
     if _backend == "sdk":
         return sdk_backend.home(req)
     return _ros_home(req)
+
+
+# NOTE: this import must stay LAST. The SDK module registers its own MCP tools
+# on the shared provider, and the MCP tool registry is first-wins — importing it
+# earlier would let its placeholder `status`/`home` shadow the live ROS2 ones.
+# Importing it here still happens before piper_ctl.run(), so every SDK handler
+# (set_enabled / enable_gripper / jog_joint / ...) is registered in time.
+from piper_arm_sdk import main as sdk_backend  # noqa: E402
 
 
 if __name__ == "__main__":
