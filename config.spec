@@ -21,6 +21,7 @@ config:
   # 不放开的话上层永远开不到满开口，>70 mm 的物体就会"夹不住"。
   # ros2 backend 会在驱动节点里关掉该 SDK 钳位并用本值做软件限位。
   gripper_stroke_m: 0.10
+  gripper_effort: 0.2
   arm_namespace: /arm
   sentinel_timeout_s: 30.0
   # joint_states_topic: /arm/joint_states_single

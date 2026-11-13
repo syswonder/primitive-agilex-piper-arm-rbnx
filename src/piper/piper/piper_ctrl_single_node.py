@@ -38,6 +38,7 @@ class PiperRosNode(Node):
         self.declare_parameter('gripper_exist', True)
         self.declare_parameter('gripper_val_mutiple', 1)
         self.declare_parameter('gripper_stroke_m', 0.10)
+        self.declare_parameter('gripper_effort', 0.2)
 
         self.can_port = self.get_parameter('can_port').get_parameter_value().string_value
         self.auto_enable = self.get_parameter('auto_enable').get_parameter_value().bool_value
@@ -53,12 +54,21 @@ class PiperRosNode(Node):
                 f"gripper_stroke_m={self.gripper_stroke_m} 不合理，夹到 [0.001, 0.10]")
             self.gripper_stroke_m = max(0.001, min(self.gripper_stroke_m, 0.10))
 
+        # 夹爪扭矩（N·m）。这台 Piper 用 0.2 左右就能夹住纸盒/西红柿，扭矩越大
+        # 夹爪越容易抖；SDK 原来写死 1.0 N·m，现在改成可配，默认 0.2。
+        self.gripper_effort = self.get_parameter('gripper_effort').get_parameter_value().double_value
+        if not 0.1 <= self.gripper_effort <= 3.0:
+            self.get_logger().warning(
+                f"gripper_effort={self.gripper_effort} 不合理，夹到 [0.1, 3.0]")
+            self.gripper_effort = max(0.1, min(self.gripper_effort, 3.0))
+
         self.get_logger().info(f"can_port is {self.can_port}")
         self.get_logger().info(f"auto_enable is {self.auto_enable}")
         self.get_logger().info(f"gripper_exist is {self.gripper_exist}")
         self.get_logger().info(f"gripper_val_mutiple is {self.gripper_val_mutiple}")
         self.get_logger().info(
             f"gripper_stroke_m is {self.gripper_stroke_m}")
+        self.get_logger().info(f"gripper_effort is {self.gripper_effort} N.m")
         # Publishers
         self.joint_pub = self.create_publisher(JointState, 'joint_states_single', 1)
         self.joint_ctrl_pub = self.create_publisher(JointState, 'joint_ctrl', 1)
@@ -370,16 +380,16 @@ class PiperRosNode(Node):
             # 夹爪控制
             if self.gripper_exist:
                 if len(joint_data.effort) >= 7:
-                    gripper_effort = clip(joint_data.effort[6], 0.5, 3)
+                    gripper_effort = clip(joint_data.effort[6], 0.1, 3)
                     # self.get_logger().info(f"gripper_effort: {gripper_effort}")
                     if not math.isnan(gripper_effort):
                         gripper_effort = round(gripper_effort * 1000)
                     else:
                         # self.get_logger().warning("Gripper effort is NaN, using default value.")
-                        gripper_effort = 1000  # 设置默认值
+                        gripper_effort = round(self.gripper_effort * 1000)
                     self.piper.GripperCtrl(abs(joint_6), gripper_effort, 0x01, 0)
                 else:
-                    self.piper.GripperCtrl(abs(joint_6), 1000, 0x01, 0)
+                    self.piper.GripperCtrl(abs(joint_6), round(self.gripper_effort * 1000), 0x01, 0)
 
 
     def enable_callback(self, enable_flag: Bool):

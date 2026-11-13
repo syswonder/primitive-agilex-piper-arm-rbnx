@@ -41,6 +41,12 @@ def generate_launch_description():
         description='Gripper mechanical stroke in metres (Piper: 0.10 = 100 mm)'
     )
 
+    gripper_effort_arg = DeclareLaunchArgument(
+        'gripper_effort',
+        default_value='0.2',
+        description='Gripper squeeze torque in N.m (Piper: 0.1-3.0; smaller = less shake)'
+    )
+
     # Define the node
     piper_node = Node(
         package='piper',
@@ -53,6 +59,7 @@ def generate_launch_description():
             'gripper_val_mutiple': LaunchConfiguration('gripper_val_mutiple'),
             'gripper_exist': LaunchConfiguration('gripper_exist'),
             'gripper_stroke_m': LaunchConfiguration('gripper_stroke_m'),
+            'gripper_effort': LaunchConfiguration('gripper_effort'),
         }],
         namespace='/arm'
     )
@@ -64,5 +71,6 @@ def generate_launch_description():
         gripper_exist_arg,
         gripper_val_mutiple_arg,
         gripper_stroke_m_arg,
+        gripper_effort_arg,
         piper_node
     ])
