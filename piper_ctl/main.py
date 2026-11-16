@@ -62,8 +62,18 @@ from robonix_api import Ok, Err
 from piper_arm_mcp import (  # type: ignore[import-not-found]
     ArmHome_Request,
     ArmHome_Response,
+    DisableArm_Request,
+    DisableArm_Response,
+    DisableGripper_Request,
+    DisableGripper_Response,
+    EnableArm_Request,
+    EnableArm_Response,
+    EnableGripper_Request,
+    EnableGripper_Response,
     GetStatus_Request,
     GetStatus_Response,
+    SetGripper_Request,
+    SetGripper_Response,
 )
 
 from piper_provider import piper_arm as piper_ctl
@@ -545,17 +555,25 @@ def _ros_home(req: ArmHome_Request) -> ArmHome_Response:
         latest: dict[str, list[float]] = {}
 
         def _on_joint_state(msg: JointState) -> None:
-            latest["pos"] = [float(v) for v in msg.position[:6]]
+            # 连夹爪一起记：joint_command 缺第 7 位时节点会把夹爪当 0 mm 闭合，
+            # 握着物体回 home 就会把物体夹死/夹坏。
+            latest["pos"] = [float(v) for v in msg.position]
 
         node.create_subscription(JointState, joint_states_topic, _on_joint_state, qos)
 
         cmd = JointState()
-        cmd.name = list(_HOME_JOINT_NAMES)
+        cmd.name = list(_HOME_JOINT_NAMES) + ["gripper"]
         cmd.position = [0.0] * 6
         cmd.velocity = [0.0] * 6 + [float(speed)]
         cmd.effort = []
 
         enable_pub.publish(Bool(data=True))
+        # 先等一帧状态拿到当前开口，再按「关节回零 + 夹爪不动」下发
+        _pre = time.monotonic() + 2.0
+        while time.monotonic() < _pre and "pos" not in latest:
+            rclpy.spin_once(node, timeout_sec=0.05)
+        keep = latest.get("pos") or []
+        cmd.position = [0.0] * 6 + [float(keep[6]) if len(keep) >= 7 else 0.0]
         deadline = time.monotonic() + min(timeout_s, 60.0)
         settled = 0
         while time.monotonic() < deadline:
@@ -773,6 +791,221 @@ def home(req: ArmHome_Request) -> ArmHome_Response:
     if _backend == "sdk":
         return sdk_backend.home(req)
     return _ros_home(req)
+
+
+def _ros_enable_flag(enabled: bool) -> tuple[bool, str, "GetStatus_Response"]:
+    """Publish `<ns>/enable_flag` and confirm the resulting telemetry.
+
+    piper 的 ROS 节点在 `enable_flag=True` 时发 `EnableArm(7)` 并顺带使能夹爪
+    （`GripperCtrl(..., 0x01)`），`False` 时发 `DisableArm(7)` 并放开夹爪。
+    所以「使能臂」和「使能夹爪」在 ros2 后端是同一个开关。
+    """
+    cfg = _resolved_cfg or {}
+    ns = str(cfg.get("arm_namespace", "/arm"))
+    if not ns.startswith("/"):
+        ns = "/" + ns
+    enable_topic = f"{ns}/enable_flag"
+
+    try:
+        import rclpy
+        from rclpy.node import Node
+        from std_msgs.msg import Bool
+    except ImportError as e:  # noqa: BLE001
+        return False, f"rclpy/std_msgs unavailable in the ros2 backend: {e}", GetStatus_Response()
+
+    owned_ctx = False
+    node = None
+    try:
+        if not rclpy.ok():
+            rclpy.init(args=None)
+            owned_ctx = True
+        node = Node("piper_enable_cmd")
+        pub = node.create_publisher(Bool, enable_topic, 1)
+        for _ in range(5):
+            pub.publish(Bool(data=bool(enabled)))
+            rclpy.spin_once(node, timeout_sec=0.05)
+            time.sleep(0.05)
+    except Exception as e:  # noqa: BLE001
+        return False, f"publish on {enable_topic} failed: {e}", GetStatus_Response()
+    finally:
+        if node is not None:
+            try:
+                node.destroy_node()
+            except Exception:  # noqa: BLE001
+                pass
+        if owned_ctx:
+            try:
+                rclpy.shutdown()
+            except Exception:  # noqa: BLE001
+                pass
+
+    time.sleep(0.4)
+    status = _ros_status(GetStatus_Request())
+    ok = bool(status.enabled) == bool(enabled) and status.connected
+    detail = (
+        f"{'enable' if enabled else 'disable'}: enable_flag={enabled} on {enable_topic}; "
+        f"{status.detail}"
+    )
+    return ok, detail, status
+
+
+def _ros_set_gripper(opening_m: float, effort_nm: float, speed_percent: int = 30) -> tuple[bool, float, str]:
+    """Command the gripper opening over `<ns>/joint_command`.
+
+    节点把 `position[6]` 当开口（米）、`effort[6]` 当夹持力（N·m），并固定用
+    `0x01`（使能）下发 `GripperCtrl`；关节保持当前角度不动。
+    """
+    cfg = _resolved_cfg or {}
+    ns = str(cfg.get("arm_namespace", "/arm"))
+    if not ns.startswith("/"):
+        ns = "/" + ns
+    joint_states_topic = str(cfg.get("joint_states_topic", f"{ns}/joint_states_single"))
+    joint_command_topic = str(cfg.get("joint_command_topic", f"{ns}/joint_command"))
+    enable_topic = f"{ns}/enable_flag"
+
+    stroke = float(cfg.get("gripper_stroke_m", 0.10) or 0.10)
+    target = max(0.0, min(float(opening_m), stroke))
+    effort = float(effort_nm) if effort_nm and effort_nm > 0 else float(cfg.get("gripper_effort", 2.0) or 2.0)
+    effort = max(0.1, min(effort, 3.0))
+    speed = max(1, min(int(speed_percent or 30), 100))
+
+    import math
+
+    try:
+        import rclpy
+        from rclpy.node import Node
+        from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
+        from sensor_msgs.msg import JointState
+        from std_msgs.msg import Bool
+    except ImportError as e:  # noqa: BLE001
+        return False, float("nan"), f"rclpy/sensor_msgs unavailable in the ros2 backend: {e}"
+
+    owned_ctx = False
+    node = None
+    try:
+        if not rclpy.ok():
+            rclpy.init(args=None)
+            owned_ctx = True
+        node = Node("piper_gripper_cmd")
+        qos = QoSProfile(reliability=ReliabilityPolicy.RELIABLE,
+                         durability=DurabilityPolicy.VOLATILE,
+                         history=HistoryPolicy.KEEP_LAST, depth=1)
+        pub = node.create_publisher(JointState, joint_command_topic, qos)
+        enable_pub = node.create_publisher(Bool, enable_topic, qos)
+        latest: dict[str, list[float]] = {}
+
+        def _on_state(msg: JointState) -> None:
+            latest["pos"] = [float(v) for v in msg.position]
+
+        node.create_subscription(JointState, joint_states_topic, _on_state, qos)
+
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and "pos" not in latest:
+            rclpy.spin_once(node, timeout_sec=0.05)
+        pos = latest.get("pos") or []
+        if len(pos) < 6:
+            return False, float("nan"), (
+                f"no JointState on {joint_states_topic} within 2.0s — CAN link or driver is down")
+
+        cmd = JointState()
+        cmd.name = list(_HOME_JOINT_NAMES) + ["gripper"]
+        cmd.position = [float(v) for v in pos[:6]] + [target]
+        cmd.velocity = [0.0] * 6 + [float(speed)]
+        cmd.effort = [0.0] * 6 + [effort]
+
+        enable_pub.publish(Bool(data=True))
+        for _ in range(20):
+            pub.publish(cmd)
+            rclpy.spin_once(node, timeout_sec=0.05)
+            time.sleep(0.05)
+            if latest.get("pos") and len(latest["pos"]) >= 7:
+                if abs(float(latest["pos"][6]) - target) <= 0.002:
+                    break
+
+        pos = latest.get("pos") or []
+        got = float(pos[6]) if len(pos) >= 7 else float("nan")
+        ok = math.isfinite(got) and abs(got - target) <= 0.004
+        return ok, got, (
+            f"gripper {'ok' if ok else 'not settled'}: target {target * 1000:.1f} mm, "
+            f"actual {got * 1000:.1f} mm, effort {effort:.2f} N·m")
+    except Exception as e:  # noqa: BLE001
+        return False, float("nan"), f"gripper command failed: {e}"
+    finally:
+        if node is not None:
+            try:
+                node.destroy_node()
+            except Exception:  # noqa: BLE001
+                pass
+        if owned_ctx:
+            try:
+                rclpy.shutdown()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+@piper_ctl.mcp("robonix/primitive/arm/enable_arm")
+def enable_arm(req: EnableArm_Request) -> EnableArm_Response:
+    """Enable the arm (and its gripper) through `<ns>/enable_flag`."""
+    if _backend == "sdk":
+        return sdk_backend.enable_arm(req)
+    ok, detail, status = _ros_enable_flag(True)
+    return EnableArm_Response(success=ok, enabled=status.enabled, arm=status.arm, detail=detail)
+
+
+@piper_ctl.mcp("robonix/primitive/arm/disable_arm")
+def disable_arm(req: DisableArm_Request) -> DisableArm_Response:
+    """Disable the arm (and release the gripper) through `<ns>/enable_flag`."""
+    if _backend == "sdk":
+        return sdk_backend.disable_arm(req)
+    ok, detail, status = _ros_enable_flag(False)
+    return DisableArm_Response(success=ok, enabled=status.enabled, arm=status.arm, detail=detail)
+
+
+@piper_ctl.mcp("robonix/primitive/arm/enable_gripper")
+def enable_gripper(req: EnableGripper_Request) -> EnableGripper_Response:
+    """Enable the gripper.
+
+    ros2 后端没有「只使能夹爪」的独立通道：piper 节点在 `enable_flag=True` 时
+    用 `EnableArm(7)` + `GripperCtrl(..., 0x01)` 一起使能，所以这里走同一开关，
+    并把当前开口重新下发一次，避免使能动作把夹持位置改掉。
+    """
+    if _backend == "sdk":
+        return sdk_backend.enable_gripper(req)
+    ok, detail, status = _ros_enable_flag(True)
+    keep = status.gripper_opening_m if status.gripper_opening_m > 0 else 0.0
+    if ok and keep > 0:
+        g_ok, got, g_detail = _ros_set_gripper(keep, 0.0, 30)
+        detail = f"{detail}；{g_detail}" if g_ok else f"{detail}；重新下发开口失败（{g_detail}）"
+    return EnableGripper_Response(success=ok, enabled=ok, arm=status.arm, detail=detail)
+
+
+@piper_ctl.mcp("robonix/primitive/arm/disable_gripper")
+def disable_gripper(req: DisableGripper_Request) -> DisableGripper_Response:
+    """Disable the gripper.
+
+    ros2 后端只能整体失能（`enable_flag=False` → `DisableArm(7)` + 夹爪 0x02 松开）。
+    只失能夹爪、保留臂使能需要固件私有指令，这里如实说明而不假装成功。
+    """
+    if _backend == "sdk":
+        return sdk_backend.disable_gripper(req)
+    return DisableGripper_Response(
+        success=False, enabled=False, arm=str((_resolved_cfg or {}).get("arm_label", "piper_ctl")),
+        detail=(
+            "ros2 后端没有「只失能夹爪」的通道（piper 节点固定 GripperCtrl 0x01）；"
+            "要松开请用 set_gripper(opening_m=0.10) 或 disable_arm 整体失能"
+        ),
+    )
+
+
+@piper_ctl.mcp("robonix/primitive/arm/set_gripper")
+def set_gripper(req: SetGripper_Request) -> SetGripper_Response:
+    """Open/close the gripper to `opening_m` with `effort_nm`, holding the arm still."""
+    if _backend == "sdk":
+        return sdk_backend.set_gripper(req)
+    ok, got, detail = _ros_set_gripper(float(req.opening_m), float(req.effort_nm), 30)
+    return SetGripper_Response(
+        success=ok, arm=str((_resolved_cfg or {}).get("arm_label", "piper_ctl")),
+        opening_m=float(got) if got == got else 0.0, contact_detected=False, detail=detail)
 
 
 # NOTE: this import must stay LAST. The SDK module registers its own MCP tools
