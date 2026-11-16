@@ -92,6 +92,9 @@ _pkg_root: Path = Path(__file__).resolve().parent.parent
 _piper_proc: Optional[subprocess.Popen] = None
 _piper_pgid: Optional[int] = None
 _resolved_cfg: Optional[dict[str, Any]] = None
+# ros2 后端：enable_flag=True 会顺带把夹爪闭合到 0 mm（节点 enable_callback 的副作用），
+# 所以只有确信「当前是失能状态」时才发使能，平时绝不碰它。
+_enable_hint: bool = True
 
 
 def _bool_arg(v: Any) -> str:
@@ -567,13 +570,34 @@ def _ros_home(req: ArmHome_Request) -> ArmHome_Response:
         cmd.velocity = [0.0] * 6 + [float(speed)]
         cmd.effort = []
 
-        enable_pub.publish(Bool(data=True))
+        global _enable_hint
+        if not _enable_hint:
+            # 只有明确被失能过才补发，否则会顺带把夹爪夹到 0
+            enable_pub.publish(Bool(data=True))
+            _enable_hint = True
         # 先等一帧状态拿到当前开口，再按「关节回零 + 夹爪不动」下发
         _pre = time.monotonic() + 2.0
         while time.monotonic() < _pre and "pos" not in latest:
             rclpy.spin_once(node, timeout_sec=0.05)
         keep = latest.get("pos") or []
-        cmd.position = [0.0] * 6 + [float(keep[6]) if len(keep) >= 7 else 0.0]
+        keep_open = float(keep[6]) if len(keep) >= 7 else 0.0
+        if len(keep) >= 7:
+            # 等夹爪开口稳定下来再冻结：读到的帧可能正好停在上一段运动中间，
+            # 若直接按它下发，会把夹爪带到那个中间值上（实测 79 mm → 18 mm）。
+            stable_until = time.monotonic() + 1.5
+            prev = keep_open
+            while time.monotonic() < stable_until:
+                rclpy.spin_once(node, timeout_sec=0.05)
+                p = latest.get("pos")
+                if p and len(p) >= 7:
+                    cur = float(p[6])
+                    if abs(cur - prev) <= 0.002:
+                        keep_open = cur
+                        break
+                    prev = cur
+                    keep_open = cur
+            log.info("%s: 夹爪保持开口 %.1f mm", arm, keep_open * 1000.0)
+        cmd.position = [0.0] * 6 + [keep_open]
         deadline = time.monotonic() + min(timeout_s, 60.0)
         settled = 0
         while time.monotonic() < deadline:
@@ -581,7 +605,8 @@ def _ros_home(req: ArmHome_Request) -> ArmHome_Response:
             rclpy.spin_once(node, timeout_sec=0.05)
             pos = latest.get("pos")
             if pos and len(pos) >= 6:
-                residual = max(abs(v) for v in pos) * 180.0 / math.pi
+                # 只看 6 个关节：第 7 位是夹爪开口（米），混进来会被当成弧度
+                residual = max(abs(v) for v in pos[:6]) * 180.0 / math.pi
                 if residual <= tol_deg:
                     settled += 1
                     if settled >= 3:
@@ -599,7 +624,7 @@ def _ros_home(req: ArmHome_Request) -> ArmHome_Response:
                 ),
                 joints_deg=[], residual_deg=float("inf"),
             )
-        joints_deg = [v * 180.0 / math.pi for v in pos]
+        joints_deg = [v * 180.0 / math.pi for v in pos[:6]]
         residual = max(abs(v) for v in joints_deg)
         ok = residual <= tol_deg
         detail = (
@@ -821,10 +846,12 @@ def _ros_enable_flag(enabled: bool) -> tuple[bool, str, "GetStatus_Response"]:
             owned_ctx = True
         node = Node("piper_enable_cmd")
         pub = node.create_publisher(Bool, enable_topic, 1)
+        global _enable_hint
         for _ in range(5):
             pub.publish(Bool(data=bool(enabled)))
             rclpy.spin_once(node, timeout_sec=0.05)
             time.sleep(0.05)
+        _enable_hint = bool(enabled)
     except Exception as e:  # noqa: BLE001
         return False, f"publish on {enable_topic} failed: {e}", GetStatus_Response()
     finally:
@@ -899,13 +926,13 @@ def _ros_set_gripper(opening_m: float, effort_nm: float, speed_percent: int = 30
 
         node.create_subscription(JointState, joint_states_topic, _on_state, qos)
 
-        deadline = time.monotonic() + 2.0
+        deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline and "pos" not in latest:
             rclpy.spin_once(node, timeout_sec=0.05)
         pos = latest.get("pos") or []
         if len(pos) < 6:
             return False, float("nan"), (
-                f"no JointState on {joint_states_topic} within 2.0s — CAN link or driver is down")
+                f"no JointState on {joint_states_topic} within 5.0s — CAN link or driver is down")
 
         cmd = JointState()
         cmd.name = list(_HOME_JOINT_NAMES) + ["gripper"]
@@ -913,7 +940,10 @@ def _ros_set_gripper(opening_m: float, effort_nm: float, speed_percent: int = 30
         cmd.velocity = [0.0] * 6 + [float(speed)]
         cmd.effort = [0.0] * 6 + [effort]
 
-        enable_pub.publish(Bool(data=True))
+        global _enable_hint
+        if not _enable_hint:
+            enable_pub.publish(Bool(data=True))
+            _enable_hint = True
         for _ in range(20):
             pub.publish(cmd)
             rclpy.spin_once(node, timeout_sec=0.05)
