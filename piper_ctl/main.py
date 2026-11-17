@@ -366,6 +366,12 @@ def _ros_activate():
             f"powered + USB-CAN attached?)"
         )
 
+    # 让驱动进入「已使能」状态：vendor 节点的 joint_callback 只在 GetEnableFlag()
+    # 为真时才发 JointCtrl，否则 home/关节指令会被静默丢弃（见 _ensure_ros_enabled）。
+    ok_enable, enable_detail = _ensure_ros_enabled(ns)
+    if not ok_enable:
+        log.warning("使能握手失败（%s）：后续 home / 关节指令可能被驱动忽略", enable_detail)
+
     try:
         piper_ctl.declare_ros2_topic(
             "robonix/primitive/arm/joint_states",
@@ -496,6 +502,51 @@ def shutdown():
 _HOME_JOINT_NAMES = ["joint1", "joint2", "joint3", "joint4", "joint5", "joint6"]
 
 
+def _ensure_ros_enabled(ns: str, timeout_s: float = 5.0) -> tuple[bool, str]:
+    """把 vendor 驱动切到「已使能」状态（发 `<ns>/enable_flag = True`）。
+
+    为什么需要：`piper_ctrl_single_node.py::joint_callback` 只在
+    `self.GetEnableFlag()` 为真时才发 `MotionCtrl_2 + JointCtrl`；而这个 flag
+    默认 False，节点自己的 auto_enable 只会 `EnableArm(7)`（电机上电），**不会**
+    把 flag 置真。于是整栈重启后没人发 enable_flag 时，关节指令会被驱动静默
+    丢弃：CAN 正常、无故障码、`motion_status=1`，但臂一动不动。
+
+    2026-11-17 11:31 就是这样：`arm/home` 40 s 残差 24.92°（J5 22.6° / J6 27.1°
+    完全没动），随后底盘因为「臂未回 home」拒绝一切移动。
+    """
+    global _enable_hint
+    import rclpy
+    from std_msgs.msg import Bool
+    node = None
+    try:
+        # 这里在 CMD_ACTIVATE 里跑，进程还没初始化过 rclpy；不 init 会
+        # NotInitializedException: rclpy.init() has not been called
+        if not rclpy.ok():
+            rclpy.init(args=None)
+        node = rclpy.create_node("piper_enable_probe")
+        pub = node.create_publisher(Bool, f"{ns}/enable_flag", 10)
+        deadline = time.monotonic() + max(0.5, timeout_s)
+        sent = 0
+        while time.monotonic() < deadline and sent < 3:
+            pub.publish(Bool(data=True))
+            sent += 1
+            rclpy.spin_once(node, timeout_sec=0.1)
+            time.sleep(0.2)
+        _enable_hint = True
+        log.info("已向 %s/enable_flag 发使能（%d 次）", ns, sent)
+        return True, "enable_flag=True published"
+    except Exception as e:  # noqa: BLE001
+        return False, f"{type(e).__name__}: {e}"
+    finally:
+        if node is not None:
+            try:
+                node.destroy_node()
+            except Exception:  # noqa: BLE001
+                pass
+        # 故意不 shutdown：本进程后面还要建短命节点（home/status），
+        # rclpy 的 init/shutdown 反复来回容易留坏状态。
+
+
 def _ros_home(req: ArmHome_Request) -> ArmHome_Response:
     """Drive J1..J6 back to the all-zero teaching pose over ROS topics.
 
@@ -600,11 +651,27 @@ def _ros_home(req: ArmHome_Request) -> ArmHome_Response:
         cmd.position = [0.0] * 6 + [keep_open]
         deadline = time.monotonic() + min(timeout_s, 60.0)
         settled = 0
+        first_pos: list[float] | None = None
+        best_move_deg = 0.0
+        moved_at = time.monotonic()
+        stalled = False
         while time.monotonic() < deadline:
             pub.publish(cmd)
             rclpy.spin_once(node, timeout_sec=0.05)
             pos = latest.get("pos")
             if pos and len(pos) >= 6:
+                if first_pos is None:
+                    first_pos = [float(v) for v in pos[:6]]
+                move_deg = max(
+                    abs(float(a) - b) for a, b in zip(pos[:6], first_pos)
+                ) * 180.0 / math.pi
+                if move_deg > best_move_deg + 0.3:
+                    best_move_deg = move_deg
+                    moved_at = time.monotonic()
+                elif time.monotonic() - moved_at > 3.0:
+                    # 指令在发、关节一动不动：驱动没使能 / 示教模式 / 关节被挡
+                    stalled = True
+                    break
                 # 只看 6 个关节：第 7 位是夹爪开口（米），混进来会被当成弧度
                 residual = max(abs(v) for v in pos[:6]) * 180.0 / math.pi
                 if residual <= tol_deg:
@@ -631,9 +698,13 @@ def _ros_home(req: ArmHome_Request) -> ArmHome_Response:
             f"{arm} home: residual {residual:.2f} deg (tol {tol_deg:.1f} deg)"
             if ok
             else (
-                f"{arm} home timed out after {timeout_s:.1f}s: residual "
-                f"{residual:.2f} deg (tol {tol_deg:.1f} deg); the driver may "
-                f"be disabled, e-stopped, or the joints are blocked"
+                f"{arm} home 没动到位：残差 {residual:.2f}°（判据 {tol_deg:.1f}°）"
+                + (
+                    f"；指令在发、关节 3 s 内几乎没动（最大位移 {best_move_deg:.1f}°）"
+                    "——驱动未使能 / 底盘在示教模式 / 关节被挡，先 `arm/status` 看 ctrl_mode"
+                    if stalled
+                    else f"；{timeout_s:.1f}s 内没收敛，可能被挡或负载过重"
+                )
             )
         )
         return ArmHome_Response(
