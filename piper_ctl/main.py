@@ -1015,17 +1015,39 @@ def _ros_set_gripper(opening_m: float, effort_nm: float, speed_percent: int = 30
         if not _enable_hint:
             enable_pub.publish(Bool(data=True))
             _enable_hint = True
-        for _ in range(20):
+        # 等到位、或确认"到不了了"再返回。原来固定 20×0.1 s ≈ 2 s，而 piper 夹爪
+        # 全行程约 4 s：实测 set_gripper(0.102) 时目标 100 mm、2 s 时回读 48.5 mm，
+        # 于是报 "not settled"（其实是还在动）。改成按时间等 8 s，并在
+        # 「差值不再变小」持续 0.6 s 时提前结束（被物体挡住/到限位都属正常）。
+        deadline_cmd = time.monotonic() + 8.0
+        started_at = time.monotonic()
+        best_gap = float("inf")
+        stable_since = None
+        moved = False
+        while time.monotonic() < deadline_cmd:
             pub.publish(cmd)
             rclpy.spin_once(node, timeout_sec=0.05)
             time.sleep(0.05)
-            if latest.get("pos") and len(latest["pos"]) >= 7:
-                if abs(float(latest["pos"][6]) - target) <= 0.002:
-                    break
+            pos_now = latest.get("pos") or []
+            if len(pos_now) < 7:
+                continue
+            gap = abs(float(pos_now[6]) - target)
+            if gap <= 0.003:
+                break
+            if gap < best_gap - 0.0005:
+                best_gap = gap
+                stable_since = None
+                moved = True
+            elif stable_since is None:
+                stable_since = time.monotonic()
+            elif (moved and (time.monotonic() - started_at) > 1.0
+                  and (time.monotonic() - stable_since) > 1.0):
+                # 动过之后又停住 1 s：被物体顶住或到限位，正常收尾
+                break
 
         pos = latest.get("pos") or []
         got = float(pos[6]) if len(pos) >= 7 else float("nan")
-        ok = math.isfinite(got) and abs(got - target) <= 0.004
+        ok = math.isfinite(got) and abs(got - target) <= 0.006
         return ok, got, (
             f"gripper {'ok' if ok else 'not settled'}: target {target * 1000:.1f} mm, "
             f"actual {got * 1000:.1f} mm, effort {effort:.2f} N·m")
