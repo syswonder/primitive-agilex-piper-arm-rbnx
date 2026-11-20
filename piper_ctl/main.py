@@ -298,7 +298,7 @@ def _ros_init(cfg: dict):
     on atlas. Heavy work belongs in on_activate so a CMD_DEACTIVATE
     → CMD_ACTIVATE re-cycle works without a half-baked init side
     effect."""
-    global _resolved_cfg
+    global _resolved_cfg, _HOME_TARGET_DEG
     cfg = cfg or {}
     try:
         sentinel_timeout = float(cfg.get("sentinel_timeout_s", 30.0))
@@ -313,6 +313,12 @@ def _ros_init(cfg: dict):
     except (TypeError, ValueError) as e:
         return Err(f"can_bitrate not integer: {e}")
     _resolved_cfg = dict(cfg)
+    home = _parse_home_target(_resolved_cfg)
+    if home is not None:
+        _HOME_TARGET_DEG = home
+    elif _resolved_cfg.get("home_joints_deg") is not None:
+        log.warning("home_joints_deg 不是 6 个有限数，忽略：%r",
+                    _resolved_cfg.get("home_joints_deg"))
     log.info("CMD_INIT ok (can_port=%s, auto_can_setup=%s, gripper_exist=%s)",
              cfg.get("can_port", "can_piper"),
              cfg.get("auto_can_setup", False),
@@ -501,6 +507,29 @@ def shutdown():
 
 _HOME_JOINT_NAMES = ["joint1", "joint2", "joint3", "joint4", "joint5", "joint6"]
 
+# 「home 到底指哪个姿态」必须三处一致：piper_ctl 的 home、lynx_quadruped 的
+# arm-home guard、抓取技能第 8 步的回位。以前各写一套（provider 回全零、
+# 底盘清单写 25°、技能回全零），结果是抓完技能把臂放回全零，底盘 guard 按
+# 25° 判「不在 home」又调一次 arm/home，臂白动一次。现在由清单
+# `piper_ctl.config.home_joints_deg` 统一定义（默认全零 = 旧行为）。
+_HOME_TARGET_DEG = [0.0] * 6
+
+
+def _parse_home_target(cfg: dict) -> list[float] | None:
+    """读 `home_joints_deg`（6 个弧度外的角度值）。坏值返回 None 让调用方忽略。"""
+    import math
+
+    raw = cfg.get("home_joints_deg")
+    if raw is None:
+        return None
+    try:
+        values = [float(v) for v in raw]
+    except (TypeError, ValueError):
+        return None
+    if len(values) != 6 or not all(math.isfinite(v) for v in values):
+        return None
+    return values
+
 
 def _ensure_ros_enabled(ns: str, timeout_s: float = 5.0) -> tuple[bool, str]:
     """把 vendor 驱动切到「已使能」状态（发 `<ns>/enable_flag = True`）。
@@ -548,7 +577,11 @@ def _ensure_ros_enabled(ns: str, timeout_s: float = 5.0) -> tuple[bool, str]:
 
 
 def _ros_home(req: ArmHome_Request) -> ArmHome_Response:
-    """Drive J1..J6 back to the all-zero teaching pose over ROS topics.
+    """Drive J1..J6 back to the configured home pose over ROS topics.
+
+    The target defaults to the all-zero teaching pose and is overridden by the
+    deployment's `home_joints_deg` (same value the chassis arm-home guard and
+    the grasp skill's final step use, so nobody re-homes after a grasp).
 
     Publishes `sensor_msgs/JointState` zeros on the joint_command topic the
     same way the grasp skill and the hand-eye tool do, enables the arm first
@@ -617,7 +650,7 @@ def _ros_home(req: ArmHome_Request) -> ArmHome_Response:
 
         cmd = JointState()
         cmd.name = list(_HOME_JOINT_NAMES) + ["gripper"]
-        cmd.position = [0.0] * 6
+        cmd.position = [float(v) for v in _HOME_TARGET_DEG]
         cmd.velocity = [0.0] * 6 + [float(speed)]
         cmd.effort = []
 
@@ -648,7 +681,7 @@ def _ros_home(req: ArmHome_Request) -> ArmHome_Response:
                     prev = cur
                     keep_open = cur
             log.info("%s: 夹爪保持开口 %.1f mm", arm, keep_open * 1000.0)
-        cmd.position = [0.0] * 6 + [keep_open]
+        cmd.position = [float(v) for v in _HOME_TARGET_DEG] + [keep_open]
         deadline = time.monotonic() + min(timeout_s, 60.0)
         settled = 0
         first_pos: list[float] | None = None
@@ -672,8 +705,11 @@ def _ros_home(req: ArmHome_Request) -> ArmHome_Response:
                     # 指令在发、关节一动不动：驱动没使能 / 示教模式 / 关节被挡
                     stalled = True
                     break
-                # 只看 6 个关节：第 7 位是夹爪开口（米），混进来会被当成弧度
-                residual = max(abs(v) for v in pos[:6]) * 180.0 / math.pi
+                # 只看 6 个关节：第 7 位是夹爪开口（米），混进来会被当成弧度。
+                # 残差按「离 home 目标的角度差」算，不是离零。
+                residual = max(
+                    abs(math.degrees(float(v)) - t)
+                    for v, t in zip(pos[:6], _HOME_TARGET_DEG))
                 if residual <= tol_deg:
                     settled += 1
                     if settled >= 3:
@@ -692,10 +728,11 @@ def _ros_home(req: ArmHome_Request) -> ArmHome_Response:
                 joints_deg=[], residual_deg=float("inf"),
             )
         joints_deg = [v * 180.0 / math.pi for v in pos[:6]]
-        residual = max(abs(v) for v in joints_deg)
+        residual = max(abs(v - t) for v, t in zip(joints_deg, _HOME_TARGET_DEG))
         ok = residual <= tol_deg
         detail = (
-            f"{arm} home: residual {residual:.2f} deg (tol {tol_deg:.1f} deg)"
+            f"{arm} home: residual {residual:.2f} deg (tol {tol_deg:.1f} deg, "
+            f"target {[round(float(v), 1) for v in _HOME_TARGET_DEG]})"
             if ok
             else (
                 f"{arm} home 没动到位：残差 {residual:.2f}°（判据 {tol_deg:.1f}°）"
