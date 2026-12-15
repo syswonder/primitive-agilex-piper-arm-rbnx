@@ -16,25 +16,47 @@ package:
 build: bash scripts/build.sh
 start: bash scripts/start.sh
 
+# Transport 与运行时实际注册一致（rbnx 1.1.0 的 CapabilityTransportCheck 会核对）。
 capabilities:
   - name: robonix/primitive/arm/driver
+    transport: grpc
   - name: robonix/primitive/arm/joint_states
+    transport: ros2
   - name: robonix/primitive/arm/joint_command
+    transport: ros2
   - name: robonix/primitive/arm/home
+    transport: mcp
   - name: robonix/primitive/arm/end_pose
+    transport: ros2
   - name: robonix/primitive/arm/pos_command
+    transport: ros2
   - name: robonix/primitive/arm/arm_status
+    transport: ros2
   - name: robonix/primitive/arm/status
+    transport: mcp
   - name: robonix/primitive/arm/set_enabled
+    transport: mcp
   - name: robonix/primitive/arm/enable_arm
+    transport: mcp
   - name: robonix/primitive/arm/disable_arm
+    transport: mcp
   - name: robonix/primitive/arm/enable_gripper
+    transport: mcp
   - name: robonix/primitive/arm/disable_gripper
+    transport: mcp
   - name: robonix/primitive/arm/jog_joint
+    transport: mcp
   - name: robonix/primitive/arm/execute_joint_trajectory
+    transport: mcp
   - name: robonix/primitive/arm/set_gripper
+    transport: mcp
   - name: robonix/primitive/arm/set_gripper_zero
+    transport: mcp
   - name: robonix/primitive/arm/emergency_stop
+    transport: mcp
   - name: robonix/primitive/arm/motion_lock
+    transport: grpc
   - name: robonix/primitive/health/state
+    transport: grpc
   - name: robonix/primitive/health/stream
+    transport: grpc
