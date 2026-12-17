@@ -30,6 +30,9 @@ Driver(CMD_INIT, config_json)):
     auto_enable         default true
     gripper_exist       default true
     gripper_val_mutiple default 2              (upstream typo preserved)
+    gripper_max_opening_m default 0.07         — max gripper opening (m), shared
+                                                 with the sdk backend; use 0.10
+                                                 for the 100 mm gripper
     arm_namespace       default "/arm"         — see note below
     joint_states_topic   default "/<ns>/joint_states_single"
     joint_command_topic  default "/<ns>/joint_command"
@@ -152,7 +155,7 @@ def _spawn_piper(cfg: dict) -> None:
         f"auto_enable:={_bool_arg(cfg.get('auto_enable', True))}",
         f"gripper_exist:={_bool_arg(cfg.get('gripper_exist', True))}",
         f"gripper_val_mutiple:={int(cfg.get('gripper_val_mutiple', 2))}",
-        f"gripper_stroke_m:={float(cfg.get('gripper_stroke_m', 0.10))}",
+        f"gripper_max_opening_m:={float(cfg.get('gripper_max_opening_m', 0.07))}",
     ]
     log_path = _pkg_root / "rbnx-build" / "data" / "piper.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
