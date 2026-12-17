@@ -35,6 +35,12 @@ def generate_launch_description():
         description='gripper'
     )
 
+    gripper_max_opening_m_arg = DeclareLaunchArgument(
+        'gripper_max_opening_m',
+        default_value='0.07',
+        description='Maximum gripper opening in metres (0.07 for the 70 mm gripper, 0.10 for the 100 mm gripper)'
+    )
+
     # Define the node
     piper_node = Node(
         package='piper',
@@ -46,6 +52,7 @@ def generate_launch_description():
             'auto_enable': LaunchConfiguration('auto_enable'),
             'gripper_val_mutiple': LaunchConfiguration('gripper_val_mutiple'),
             'gripper_exist': LaunchConfiguration('gripper_exist'),
+            'gripper_max_opening_m': LaunchConfiguration('gripper_max_opening_m'),
         }],
         namespace='/arm'
     )
@@ -56,5 +63,6 @@ def generate_launch_description():
         auto_enable_arg,
         gripper_exist_arg,
         gripper_val_mutiple_arg,
+        gripper_max_opening_m_arg,
         piper_node
     ])

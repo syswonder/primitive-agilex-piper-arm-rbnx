@@ -8,6 +8,12 @@ config:
   # SDK deployments commonly override this with can_left or can_right.
   can_port: can_piper
 
+  # Shared by both backends. float, metres, default: 0.07; ROS 2 range:
+  # 0.001..0.10 beyond which the value is clamped. Maximum gripper opening.
+  # AgileX ships this arm with 70 mm and 100 mm grippers: keep 0.07 for the
+  # 70 mm gripper and set 0.10 for the 100 mm one.
+  gripper_max_opening_m: 0.07
+
   # ROS 2 backend options. Ignored by the SDK backend.
   can_bitrate: 1000000
   can_usb_address: ""
@@ -51,9 +57,6 @@ config:
   # float, degrees, default: 1.5; range: 0.1..5.0.
   # Every joint must remain within this error to complete a waypoint.
   joint_position_tolerance_deg: 1.5
-
-  # float, metres, default: 0.07; must be > 0.
-  gripper_max_opening_m: 0.07
 
   # float, default: 1.0; must be > 0. Converts metres to the SDK command scale.
   gripper_multiplier: 1.0
