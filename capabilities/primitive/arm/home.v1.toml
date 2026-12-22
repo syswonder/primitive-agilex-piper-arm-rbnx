@@ -1,0 +1,9 @@
+[contract]
+id = "robonix/primitive/arm/home"
+version = "1"
+kind = "primitive"
+idl = "piper_arm/srv/ArmHome.srv"
+description = "Drive joints J1..J6 back to the all-zero teaching pose (the posture piper_ctl produces at startup) and verify the arm actually settled there. Use it before any chassis/quadruped motion, before parking, and after a grasp, so the arm is never left folded over the body or hovering over the table while the base moves. Idempotent: calling it when the arm is already home just confirms and returns. tol_deg<=0 means 3.0 deg, timeout_s<=0 means 25.0 s, speed_percent<=0 means 30 %."
+
+[mode]
+type = "rpc"
